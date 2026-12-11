@@ -44,6 +44,17 @@ class CycleHistoryTest(unittest.TestCase):
     def bucket(self, state):
         return state["history"]["hours"][hour_key(T0)]
 
+    def test_no_haproxy_socket_no_haproxy_checks(self):
+        # ctl-host: Telegram и почта напрямую, HAProxy нет — вечной тревоги «сокет недоступен» быть не должно
+        state = new_state()
+        self.cycle(state, ip={("A", "a:1"): {"status": 1}})
+        self.assertFalse([k for k in state["checks"] if "haproxy" in k or k.startswith("hap")])
+
+    def test_haproxy_socket_configured_still_checked(self):
+        state = new_state()
+        self.cycle(state, ip={("A", "a:1"): {"status": 1}}, cfg=dict(CFG, haproxy_socket="/run/x.sock"))
+        self.assertIn("source:haproxy", state["checks"])
+
     def test_fail_and_touch_recorded(self):
         state = new_state()
         self.cycle(state, ip={("A", "a:1"): {"status": 0}, ("B", "b:1"): {"status": 1}})

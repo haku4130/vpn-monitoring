@@ -31,15 +31,19 @@ This project checks each of these failures directly and alerts only when they pe
 |---|---|
 | 🔌 Locations | [xray-checker](https://github.com/kutovoys/xray-checker) connects through every subscription entry; alerts with a human-readable cause: no first byte, cut bandwidth, EOF, refused |
 | 🔌 Exits | a second checker downloads a file that is blocked in Russia, so a "working" exit that leaks traffic directly is caught |
+| 🇷🇺 Checkers inside Russia | optional second pair of checkers on a Russian server: alerts follow the same path real users take, and the checker abroad adds a hint ("works from outside Russia") |
 | 🧯 Mass outage | if half of the locations fail at once, it sends one "mass outage" message instead of fifteen |
 | 🔌 HAProxy | backends and whole pools (SOCKS pool for Telegram, SMTP tunnels) through the admin socket |
 | 📊 Traffic quotas | per-node rx/tx counters over SSH against the provider's monthly limit |
+| 🧱 Clients without data | per-node TCP summary from `ss`: many client IPs hold connections but never receive a byte — the signature of a DPI block where the client can't speak first |
+| 🔌 conntrack table | fill level of `nf_conntrack` and fresh `table full` lines in the kernel log, with the top client IPs on the entry ports |
 | 📺 YouTube ads | every 3 h: which country YouTube sees for each location; not `RU` twice in a row means ads are back |
 | 📺 YouTube speed | Russian locations: downloads 1 MB of the player script; too slow means YouTube is being throttled |
 | 🎭 Masking | the selfsteal domain still points to the node, and Reality serves a certificate valid for > N days |
 | 📥 Subscription via CDN | the domain resolves to the current CDN edge, the link returns 200, the certificate is fresh; also checked through each location |
 | 🌐 Web | the cabinet and the landing page, checked from inside Russia (catches IP bans that a check from abroad can't see) |
 | 🗓 Daily summary | an album of 4 cards and a short caption at a fixed hour; it doubles as a heartbeat, so silence means a problem, not "all green" |
+| 🔇 Mute | `mute_name_patterns`: locations matching a regex are skipped and their open alerts are dropped silently — for a known, long-lived outage |
 
 **External watchdog** (on a different server, every minute)
 
@@ -133,6 +137,7 @@ uv run pytest
 | `watchdog/watchdog.py` | external watchdog: HTTP and certificate checks, Telegram webhook health |
 | `deploy/alerter/` | example config, systemd unit, step-by-step deployment and rollback |
 | `deploy/watchdog/` | example `checks.json`, systemd service and timer |
+| `deploy/node/` | `zanity-counters`: forced-command script on each node (traffic counters, TCP clients, conntrack) |
 | `deploy/monitoring/` | docker-compose for the two xray-checker instances |
 | `docs/OPERATIONS.md` | production notes (in Russian) |
 

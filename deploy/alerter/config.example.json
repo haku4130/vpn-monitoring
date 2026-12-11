@@ -29,6 +29,8 @@
    "min_bytes": 1048576
   }
  },
+ "_comment_mute": "regex по имени локации: такие локации не проверяются ни по IP, ни по выходу и не считаются в массовом падении, их открытые тревоги снимаются молча. Пример: [\" · front-1$\"] — запасные входы front-1, пока front-1 отрезан от РФ (12-11)",
+ "mute_name_patterns": [],
  "_comment_skip": "российские локации ходят напрямую, заблокированный в РФ зонд им недоступен — выход у них не проверяем, вместо этого yt_speed проверяет YouTube",
  "exit_check_skip_addresses": [
   "node-c.example.net:3443",
@@ -130,6 +132,28 @@
    ]
   }
  ],
+ "_comment_peer_watch": "Детектор «клиенты без данных» по выводу zanity-counters (строки peer): тревога, если у ноды >= min_dead_ips клиентских IP держат >= min_conns соединений без единого принятого байта и их доля >= dead_ratio. Так выглядит блок ТСПУ «клиент говорит первым» (2026-11-22). ignore_ips — свои серверы (мосты, реле), ports — по желанию, {нода: [порты]}; skip_nodes — ноды без прямых клиентских входов в подписках (открытая тревога такой ноды удаляется молча); опрос вместе со счётчиками (quota_poll_seconds).",
+ "peer_watch": {
+  "min_dead_ips": 5,
+  "dead_ratio": 0.2,
+  "min_conns": 2,
+  "failures_before_alert": 2,
+  "ignore_ips": [
+   "203.0.113.10",
+   "203.0.113.13"
+  ],
+  "skip_nodes": []
+ },
+ "_comment_conntrack": "Заполнение таблицы conntrack по выводу zanity-counters (строки conntrack и ct_full, опрос вместе со счётчиками, quota_poll_seconds): тревога conntrack:<нода>, если записей >= warn_percent от nf_conntrack_max или в dmesg появилась «table full» после прошлого опроса; одна на эпизод, «восстановилось» — когда ниже порога и новых «table full» нет. top_nodes — входы: в тексте топ top_n IP по ESTAB-соединениям (ss, строки peer) на портах top_ports [от, до]. nodes — кого ждём: нода из списка без строки conntrack даёт тревогу conntrack_src (старый скрипт); ноды вне списка не проверяются.",
+ "conntrack": {
+  "warn_percent": 70,
+  "failures_before_alert": 1,
+  "top_nodes": ["node-b", "node-f"],
+  "top_ports": [3442, 3461],
+  "top_n": 3,
+  "nodes": ["node-b", "node-f", "exit-1", "node-a", "exit-6", "exit-2", "front-1", "front-2", "exit-5"],
+  "skip_nodes": []
+ },
  "_comment_sources": "interval_seconds — PROXY_CHECK_INTERVAL чекера; failures_before_alert у источника считается в замерах чекера, а не в опросах алертера: ip 3×300 с ≈ 15 мин, выход 2×900 с ≈ 15–30 мин",
  "yt_region": {
   "poll_seconds": 10800,

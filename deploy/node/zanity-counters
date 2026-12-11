@@ -1,0 +1,33 @@
+#!/bin/sh
+# zanity-counters — отдаёт счётчики сетевых интерфейсов, аптайм и сводку TCP-клиентов.
+# Ставится forced command'ом в authorized_keys: шелла по этому ключу нет.
+# peer <ip> <локальный порт> <соединений> <из них с принятыми данными> — для детектора «клиенты без данных»
+# (алертер, peer_watch): при блоке ТСПУ «клиент говорит первым» TCP есть, а bytes_received нет совсем.
+printf 'host %s\n' "$(hostname)"
+printf 'uptime %s\n' "$(cut -d. -f1 /proc/uptime)"
+# conntrack <записей> <лимит> и ct_full <строк «table full» в dmesg> <время последней, с с загрузки> (алертер, conntrack)
+ct=/proc/sys/net/netfilter
+[ -r "$ct/nf_conntrack_count" ] && printf 'conntrack %s %s\n' "$(cat "$ct/nf_conntrack_count")" "$(cat "$ct/nf_conntrack_max")"
+if kmsg=$(dmesg 2>/dev/null); then
+  printf '%s\n' "$kmsg" | awk '/nf_conntrack: table full/ { n++; t = $0; sub(/^\[ */, "", t); sub(/\].*/, "", t) }
+    END { printf "ct_full %d %s\n", n, n ? t : 0 }'
+fi
+for s in /sys/class/net/*/statistics; do
+  d=$(basename "$(dirname "$s")")
+  case "$d" in lo|docker*|veth*|br-*|warp*|wg*|tun*|tap*) continue ;; esac
+  printf '%s rx %s tx %s\n' "$d" "$(cat "$s/rx_bytes")" "$(cat "$s/tx_bytes")"
+done
+# только входящие: локальный порт должен слушаться (исходящие соединения xray к сайтам не нужны)
+listen=$(ss -ltnH 2>/dev/null | awk '{p = $4; sub(/.*:/, "", p); printf "%s,", p}')
+ss -tniH state established 2>/dev/null | awk -v listen=",$listen" '
+  function flush() { if (key != "") { n[key]++; if (got) d[key]++ } key = ""; got = 0 }
+  /^[^ \t]/ {
+    flush()
+    lp = $3; sub(/.*:/, "", lp)
+    ip = $4; sub(/:[0-9]+$/, "", ip); gsub(/^\[(::ffff:)?|\]$/, "", ip)
+    if (lp != 22 && index(listen, "," lp ",") && ip !~ /^(127\.|::1$)/) key = ip " " lp
+    next
+  }
+  { if (match($0, /bytes_received:[0-9]+/) && substr($0, RSTART + 15, RLENGTH - 15) + 0 > 0) got = 1 }
+  END { flush(); for (k in n) printf "peer %s %d %d\n", k, n[k], d[k] + 0 }
+'

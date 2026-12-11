@@ -379,7 +379,126 @@ def _parse_counters(stdout):
             data["uptime"] = int(p[1])
         elif len(p) == 5 and p[1] == "rx" and p[3] == "tx":
             data["ifaces"][p[0]] = [int(p[2]), int(p[4])]
+        elif len(p) == 5 and p[0] == "peer":
+            # peer <ip> <локальный порт> <соединений> <из них с принятыми данными>
+            data.setdefault("peers", []).append((p[1], int(p[2]), int(p[3]), int(p[4])))
+        elif len(p) == 3 and p[0] == "conntrack":
+            data["conntrack"] = (int(p[1]), int(p[2]))
+        elif len(p) == 3 and p[0] == "ct_full":
+            # строк «table full» в dmesg и время последней в секундах с загрузки
+            data["ct_full"] = (int(p[1]), float(p[2]))
     return data if data["ifaces"] else None
+
+
+# --------------------------------------------------------------------------- клиенты без данных
+
+def peer_block_stats(peers, ignore=(), ports=None, min_conns=2):
+    """Клиентские IP ноды: «мёртвые» держат min_conns+ соединений и ни в одном нет принятых данных.
+
+    Так выглядит региональный блок ТСПУ 2026-11-22: TCP проходит, а всё, что шлёт клиент, глохнет
+    Свои серверы (мосты, реле, панель) — в ignore.
+    """
+    agg = {}
+    for ip, lport, conns, with_data in peers:
+        if ip in ignore or (ports and lport not in ports):
+            continue
+        a = agg.setdefault(ip, [0, 0])
+        a[0] += conns
+        a[1] += with_data
+    dead = sorted(ip for ip, (c, d) in agg.items() if d == 0 and c >= min_conns)
+    live = sorted(ip for ip, (c, d) in agg.items() if d > 0)
+    return dead, live
+
+
+def _prefix16(ip):
+    p = ip.split(".")
+    return "%s.%s.x" % (p[0], p[1]) if len(p) == 4 else ip.split(":")[0] + ":…"
+
+
+def forget_checks(state, *keys):
+    """Проверку для ноды выключили — открытая тревога не должна висеть в сводке вечно (молча, без «восстановилось»)."""
+    for key in keys:
+        state["checks"].pop(key, None)
+
+
+def peer_watch_check(name, cur, cfg, state, events, summary):
+    pw = cfg.get("peer_watch")
+    if not pw or name in pw.get("skip_nodes", []):
+        forget_checks(state, "peers:%s" % name)
+        return
+    if "peers" not in cur:
+        return
+    dead, live = peer_block_stats(cur["peers"], set(pw.get("ignore_ips", [])),
+                                  set(pw.get("ports", {}).get(name, [])) or None, pw.get("min_conns", 2))
+    total = len(dead) + len(live)
+    bad = len(dead) >= pw.get("min_dead_ips", 5) and len(dead) >= pw.get("dead_ratio", 0.2) * total
+    summary.setdefault("peers", {})[name] = (len(dead), total)
+    counts = {}
+    for ip in dead:
+        counts[_prefix16(ip)] = counts.get(_prefix16(ip), 0) + 1
+    top = ", ".join("%s ×%d" % kv for kv in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5])
+    detail = ("%d из %d клиентских IP держат соединения без данных — похоже на блок ТСПУ (%s)"
+              % (len(dead), total, top)) if bad else "клиенты получают данные (%d из %d без данных)" % (len(dead), total)
+    evaluate("peers:%s" % name, not bad, detail, state, cfg, events, threshold=pw.get("failures_before_alert", 2))
+
+
+# --------------------------------------------------------------------------- таблица conntrack
+
+def conntrack_top(peers, ports, n):
+    """Топ клиентских IP по ESTAB-соединениям на портах [lo, hi] (строки peer, то есть ss)."""
+    lo, hi = ports
+    agg = {}
+    for ip, lport, conns, _ in peers:
+        if lo <= lport <= hi:
+            agg[ip] = agg.get(ip, 0) + conns
+    return sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+
+
+def conntrack_fresh_full(prev, ct_full, uptime, window):
+    """Появилась ли «table full» после прошлого опроса. Без прошлого — не старше window секунд."""
+    n, last = ct_full
+    if not n:
+        return False
+    if prev is None:
+        return uptime - last <= window
+    if uptime < prev.get("uptime", 0):  # перезагрузка: dmesg начат заново
+        return True
+    return last > prev.get("full_ts", 0)
+
+
+def conntrack_check(name, cur, cfg, state, events, summary):
+    """Заполнение conntrack на ноде (2026-11-23: петля клиента забила таблицу node-b и положила все входы)."""
+    ct = cfg.get("conntrack")
+    nodes = ct.get("nodes") if ct else None
+    if not ct or name in ct.get("skip_nodes", []) or (nodes is not None and name not in nodes):
+        forget_checks(state, "conntrack:%s" % name, "conntrack_src:%s" % name)
+        return
+    if nodes is not None:
+        evaluate("conntrack_src:%s" % name, "conntrack" in cur,
+                 "нода не отдаёт заполнение conntrack (старый zanity-counters?)", state, cfg, events, threshold=1)
+    if "conntrack" not in cur:
+        return
+    count, mx = cur["conntrack"]
+    pct = count * 100.0 / mx if mx else 0.0
+    fresh = False
+    if "ct_full" in cur:
+        store = state.setdefault("conntrack", {})
+        fresh = conntrack_fresh_full(store.get(name), cur["ct_full"], cur.get("uptime", 0),
+                                     cfg.get("quota_poll_seconds", 600))
+        store[name] = {"full_ts": cur["ct_full"][1], "uptime": cur.get("uptime", 0)}
+    summary.setdefault("conntrack", {})[name] = (count, mx, fresh)
+
+    bad = pct >= ct.get("warn_percent", 70) or fresh
+    detail = "%d из %d (%.0f%%)" % (count, mx, pct)
+    if fresh:
+        detail += " · свежие «table full» в журнале ядра — пакеты отбрасываются"
+    if bad and name in ct.get("top_nodes", []):
+        ports = tuple(ct.get("top_ports", [3442, 3461]))
+        top = conntrack_top(cur.get("peers", []), ports, ct.get("top_n", 3))
+        detail += " · топ IP на входах %d–%d: %s" % (
+            ports[0], ports[1], ", ".join("%s ×%d" % kv for kv in top) if top else "нет данных ss")
+    evaluate("conntrack:%s" % name, not bad, detail, state, cfg, events,
+             threshold=ct.get("failures_before_alert", 1))
 
 
 def period_key(cycle_day):
@@ -413,6 +532,10 @@ def quota_cycle(cfg, state, events, summary):
                  "нода не отдаёт счётчики", state, cfg, events)
         if not cur:
             continue
+        peer_watch_check(name, cur, cfg, state, events, summary)
+        conntrack_check(name, cur, cfg, state, events, summary)
+        for k in ("peers", "conntrack", "ct_full"):
+            cur.pop(k, None)  # в state храним только счётчики
 
         st = store.setdefault(name, {"used": 0, "period": None, "last": None, "notified": []})
         period = period_key(node.get("cycle_day", 1))
@@ -446,6 +569,9 @@ def quota_cycle(cfg, state, events, summary):
                 events.append(("warn" if th < 100 else "down", "quota:%s" % name,
                                "израсходовано %.0f%% (%.0f из %d ГиБ), период с %s"
                                % (pct, used_gib, limit, st["period"])))
+    if summary.get("conntrack"):
+        log("conntrack: " + ", ".join("%s %d/%d %.0f%%%s" % (n, c, m, c * 100.0 / m if m else 0, " table-full" if f else "")
+                                      for n, (c, m, f) in sorted(summary["conntrack"].items())))
 
 
 # --------------------------------------------------------------------------- регион YouTube (реклама)
@@ -764,11 +890,25 @@ def web_url(spec, cfg):
     return spec["url"]
 
 
-def web_cycle(cfg, state, events, summary):
-    """Кабинет и лендинг из РФ (с ctl-host через front-1) и путь вебхука Telegram через socks бота.
+def checker_socks_ports(container):
+    """{имя локации: socks-порт} из конфига xray внутри чекера или None, если чекер не ответил."""
+    try:
+        out = subprocess.run(["docker", "exec", container, "cat", "/app/xray_config.json"],
+                             capture_output=True, timeout=30)
+        if out.returncode:
+            return None
+        raw = out.stdout.decode("utf-8", "replace") if isinstance(out.stdout, bytes) else out.stdout
+        return {i["tag"].rsplit("_vless", 1)[0]: i["port"] for i in json.loads(raw)["inbounds"]}
+    except Exception:
+        return None
 
-    Внешний сторож на exit-1 видит те же адреса снаружи РФ, но не видит бана front-1 из РФ, а при смерти
-    exit-1 молчит сам — хотя exit-1 стоит в цепочке вебхука (exit-4:88 → exit-1:8443 → ctl-host).
+
+def web_cycle(cfg, state, events, summary):
+    """Кабинет, лендинг и прямые входы глазами РФ и путь вебхука Telegram.
+
+    Алертер живёт вне РФ, поэтому «из РФ» — это `via_location`: curl внутри контейнера
+    ip-чекера через socks-порт локации («🇷🇺 Россия» = IP node-b). Внешний сторож на exit-1 видит те же
+    адреса снаружи РФ, но не видит бана front-1/front-2 из РФ.
     """
     wc = cfg.get("web_checks")
     if not wc:
@@ -778,14 +918,32 @@ def web_cycle(cfg, state, events, summary):
         return
     state["web_last_poll"] = now
     proxy = tg_target(cfg)[2]
+    timeout = str(wc.get("timeout_seconds", 15))
+    container = wc.get("via_container", (cfg.get("sources", {}).get("ip") or {}).get("container"))
+    ports = None
+    if any(spec.get("via_location") for spec in wc.get("checks", [])):
+        ports = checker_socks_ports(container) if container else None
+        if ports is None:
+            log("web: чекер %s не отдал конфиг — пробы через локации пропускаю" % container)
+    keep = set()
     for spec in wc.get("checks", []):
+        key = "web:%s" % spec["label"]
+        keep.add(key)
         url = web_url(spec, cfg)
         if not url:
             log("web: %s — нет %s в .env бота" % (spec["label"], spec["webhook_from_env"]))
             continue
-        cmd = ["curl", "-s", "-m", str(wc.get("timeout_seconds", 15)), "-A", "zanity-alerter",
-               "-w", "\n%{http_code}"]
-        if spec.get("proxy") and proxy:
+        cmd = ["curl", "-s", "-m", timeout, "-A", "zanity-alerter", "-w", "\n%{http_code}"]
+        via = spec.get("via_location")
+        if via:
+            if ports is None:
+                continue  # чекер лёг: это ловит source:ip, а не N web-тревог
+            if via not in ports:
+                evaluate(key, False, "локации «%s» нет в чекере" % via,
+                         state, cfg, events, threshold=wc.get("failures_before_alert", 3))
+                continue
+            cmd = ["docker", "exec", container] + cmd + ["-x", "socks5h://127.0.0.1:%d" % ports[via]]
+        elif spec.get("proxy") and proxy:
             cmd += ["--proxy", proxy]
         try:
             out = subprocess.run(cmd + [url], capture_output=True, timeout=40)
@@ -793,9 +951,11 @@ def web_cycle(cfg, state, events, summary):
             problem = web_problem(out.returncode, int(code or 0), body, spec)
         except Exception as e:
             problem = "проба упала: %s" % type(e).__name__
-        evaluate("web:%s" % spec["label"], problem is None, problem or "открывается",
+        evaluate(key, problem is None, problem or "открывается",
                  state, cfg, events, threshold=wc.get("failures_before_alert", 3))
         log("web: %s %s" % (spec["label"], problem or "ok"))
+    for key in [k for k in state["checks"] if k.startswith("web:") and k not in keep]:
+        state["checks"].pop(key)  # проверку убрали или переименовали — тревога не должна висеть вечно
 
 
 def cdn_via_targets(ports, names):
@@ -933,6 +1093,51 @@ def evaluate_sample(key, v, detail, source, state, cfg, events, now=None):
     st["sample"] = sample
 
 
+def primary_source(cfg, kind, state, events):
+    """Чекер, по которому считаются тревоги kind ('ip' — локации, 'exit' — выходы).
+
+    С 2026-11-23 есть копия чекеров в РФ (node-f, sources.<kind>_ru): путь до входов как у пользователей.
+    Если она задана и отвечает — основная она, а локальный чекер ctl-host даёт подсказку «снаружи РФ работает / нет».
+    Не отвечает — тревоги идут по локальному чекеру, а сам факт пишется как source:<kind>_ru.
+    Возвращает (источник, данные, данные-подсказка или None, локальные данные).
+    """
+    src = cfg["sources"].get(kind)
+    local = scrape(src) if src else None
+    if src:
+        evaluate("source:%s" % kind, local is not None, "чекер %s недоступен" % src["name"], state, cfg, events)
+    ru = cfg["sources"].get(kind + "_ru")
+    if ru:
+        ru_data = scrape(ru)
+        evaluate("source:%s_ru" % kind, ru_data is not None,
+                 "чекер %s недоступен — тревоги идут по чекеру ctl-host" % ru["name"], state, cfg, events)
+        if ru_data is not None:
+            return ru, ru_data, local, local
+    return src, local, None, local
+
+
+def hint_text(other, key):
+    """Подсказка ко второму чекеру: как эта локация выглядит снаружи РФ (ctl-host)."""
+    if other is None:
+        return ""
+    v = other.get(key)
+    if v is None:
+        return ""
+    return " · снаружи РФ работает" if v.get("status", 0) >= 1 else " · снаружи РФ тоже не работает"
+
+
+def drop_muted(data, other, cfg, state, prefix):
+    """Локации из mute_name_patterns не проверяем; их открытые тревоги забываем молча."""
+    pats = [re.compile(x) for x in cfg.get("mute_name_patterns", [])]
+    if not pats:
+        return data, other
+    muted = lambda k: any(x.search(k[0]) for x in pats)
+    for name in list(state["checks"]):
+        if name.startswith(prefix) and any(x.search(name[len(prefix):]) for x in pats):
+            del state["checks"][name]
+    keep = lambda d: {k: v for k, v in d.items() if not muted(k)} if d else d
+    return keep(data), keep(other)
+
+
 def run_cycle(cfg, state):
     events = []
     summary = {}
@@ -940,9 +1145,8 @@ def run_cycle(cfg, state):
 
     # --- локации: жива ли вообще
     labels = cfg.get("entry_labels")
-    ip_src = cfg["sources"]["ip"]
-    ip_data = scrape(ip_src)
-    evaluate("source:ip", ip_data is not None, "чекер %s недоступен" % ip_src["name"], state, cfg, events)
+    ip_src, ip_data, ip_other, _ = primary_source(cfg, "ip", state, events)
+    ip_data, ip_other = drop_muted(ip_data, ip_other, cfg, state, "loc:")
     if ip_data:
         summary["locations"] = ip_data
         down = [n for (n, a), v in ip_data.items() if v.get("status", 0) < 1]
@@ -968,6 +1172,8 @@ def run_cycle(cfg, state):
             detail = entry_label(addr, labels)
             if not ok and ip_errors is not None:
                 detail += " — " + checker_problem(ip_errors.get(name), ip_src.get("timeout_seconds"), None)
+            if not ok:
+                detail += hint_text(ip_other, (name, addr))
             evaluate_sample("loc:%s" % name, v, detail, ip_src, state, cfg, events, now)
             for f in ("hist_sample", "hist_at"):
                 state["checks"]["loc:%s" % name].pop(f, None)
@@ -983,11 +1189,9 @@ def run_cycle(cfg, state):
             history.touch(state, now, key, alerted)
 
     # --- выход за границу: жив ли и не порезан ли
-    ex_src = cfg["sources"].get("exit")
-    if ex_src:
-        ex_data = scrape(ex_src)
-        evaluate("source:exit", ex_data is not None, "чекер %s недоступен" % ex_src["name"],
-                 state, cfg, events)
+    if cfg["sources"].get("exit") or cfg["sources"].get("exit_ru"):
+        ex_src, ex_data, ex_other, _ = primary_source(cfg, "exit", state, events)
+        ex_data, ex_other = drop_muted(ex_data, ex_other, cfg, state, "exit:")
         if ex_data:
             skip = set(cfg.get("exit_check_skip_addresses", []))
             summary["exits"] = {k: v for k, v in ex_data.items() if k[1] not in skip}
@@ -1004,6 +1208,7 @@ def run_cycle(cfg, state):
                 if v.get("status", 0) < 1:
                     detail += " — " + checker_problem(ex_errors.get(name), ex_src.get("timeout_seconds"),
                                                       ex_src.get("min_bytes", 1048576))
+                    detail += hint_text(ex_other, (name, addr))
                 key = "exit:%s" % name
                 sample = [v.get("status", 0), v.get("latency", 0)]
                 is_new = sample != state["checks"].get(key, {}).get("sample")
@@ -1014,8 +1219,10 @@ def run_cycle(cfg, state):
                         history.add_latency(state, now, key, v.get("latency", 0))
 
     # --- HAProxy: телеграм и почта кабинета
-    hap = haproxy_backends(cfg)
-    evaluate("source:haproxy", hap is not None, "сокет HAProxy недоступен", state, cfg, events)
+    # на ctl-host HAProxy нет (Telegram и почта напрямую): без haproxy_socket в конфиге блок не нужен
+    hap = haproxy_backends(cfg) if cfg.get("haproxy_socket") else None
+    if cfg.get("haproxy_socket"):
+        evaluate("source:haproxy", hap is not None, "сокет HAProxy недоступен", state, cfg, events)
     if hap:
         summary["haproxy"] = hap
         for backend, status in hap.items():

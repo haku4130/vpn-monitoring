@@ -104,5 +104,78 @@ class Cycle(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
 
 
+RU = {"label": "Кабинет из РФ («Россия» → front-1)", "url": "https://cabinet.example.net/",
+      "via_location": "🇷🇺 Россия", "contains": "<title>ZanityVPN</title>"}
+XRAY = '{"inbounds": [{"port": 10001, "tag": "🇳🇱 Нидерланды_vless_0_Inbound"},' \
+       ' {"port": 10007, "tag": "🇷🇺 Россия_vless_1_Inbound"}]}'
+
+
+class ViaLocation(unittest.TestCase):
+    """РФ-пробы с ctl-host: curl внутри контейнера чекера через socks-порт локации (IP её выхода)."""
+
+    def setUp(self):
+        self.env = env_file("BOT_TOKEN=t\nPROXY_URL=\n")
+        self.cfg = {"bot_env": self.env, "failures_before_alert": 3,
+                    "sources": {"ip": {"container": "checker"}},
+                    "web_checks": {"failures_before_alert": 2, "timeout_seconds": 15, "checks": [RU, CAB]}}
+        self.state = {"checks": {}}
+        self.calls = []
+        self.xray = XRAY
+        self.reply = (0, 200, "<title>ZanityVPN</title>")
+
+    def tearDown(self):
+        os.unlink(self.env)
+
+    def fake_run(self, cmd, **kw):
+        self.calls.append(cmd)
+        if cmd[-1] == "/app/xray_config.json":
+            if self.xray is None:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"no such container")
+            return subprocess.CompletedProcess(cmd, 0, self.xray.encode(), b"")
+        exit_code, code, body = self.reply
+        return subprocess.CompletedProcess(cmd, exit_code, ("%s\n%s" % (body, code)).encode(), b"")
+
+    def cycle(self):
+        events = []
+        with mock.patch.object(alerter.subprocess, "run", self.fake_run), \
+                mock.patch.object(alerter, "log", lambda m: None):
+            alerter.web_cycle(self.cfg, self.state, events, {})
+        return events
+
+    def test_curl_runs_in_checker_through_location_socks(self):
+        self.assertEqual(self.cycle(), [])
+        via = [c for c in self.calls if c[:3] == ["docker", "exec", "checker"] and "curl" in c]
+        self.assertEqual(len(via), 1)
+        self.assertIn("socks5h://127.0.0.1:10007", via[0])
+        self.assertEqual(via[0][-1], RU["url"])
+        plain = [c for c in self.calls if c[0] == "curl"]
+        self.assertEqual(len(plain), 1)  # обычная проверка — как раньше, с хоста
+        self.assertNotIn("docker", plain[0])
+
+    def test_failure_through_location_alerts_after_threshold(self):
+        self.reply = (28, 0, "")
+        self.assertEqual(self.cycle(), [])
+        events = self.cycle()
+        self.assertIn(("down", "web:" + RU["label"], "не ответил за отведённое время"), events)
+
+    def test_missing_location_is_a_problem(self):
+        self.xray = '{"inbounds": [{"port": 10001, "tag": "🇳🇱 Нидерланды_vless_0_Inbound"}]}'
+        self.cycle()
+        events = self.cycle()
+        self.assertIn(("down", "web:" + RU["label"], "локации «🇷🇺 Россия» нет в чекере"), events)
+
+    def test_checker_down_skips_via_checks_without_alert(self):
+        self.xray = None
+        for _ in range(3):
+            self.cycle()
+        self.assertNotIn("web:" + RU["label"], self.state["checks"])
+        self.assertIn("web:" + CAB["label"], self.state["checks"])
+
+    def test_removed_check_is_forgotten(self):
+        self.state["checks"]["web:Старая проверка"] = {"alerted": True, "fails": 3}
+        self.cycle()
+        self.assertNotIn("web:Старая проверка", self.state["checks"])
+
+
 if __name__ == "__main__":
     unittest.main()

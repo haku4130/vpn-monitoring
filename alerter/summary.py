@@ -91,6 +91,12 @@ def pretty(key, name=lambda s: s):
         return "Трафик на " + key[6:]
     if key.startswith("quota_src:"):
         return "Счётчики трафика: " + key[10:]
+    if key.startswith("peers:"):
+        return "Клиенты без данных на " + key[6:]
+    if key.startswith("conntrack:"):
+        return "Таблица conntrack на " + key[10:]
+    if key.startswith("conntrack_src:"):
+        return "Данные conntrack: " + key[14:]
     if key.startswith("source:"):
         return "Источник данных: " + key[7:]
     if key.startswith("mask:"):
@@ -127,6 +133,8 @@ GROUP_KINDS = {
     "hap_pool": ("HAProxy, пулы", ("пул", "пула", "пулов"), "🔌"),
     "quota": ("Трафик", ("нода", "ноды", "нод"), "🔌"),
     "quota_src": ("Счётчики трафика", ("нода", "ноды", "нод"), "🔌"),
+    "peers": ("Клиенты без данных", ("нода", "ноды", "нод"), "🧱"),
+    "conntrack_src": ("Данные conntrack", ("нода", "ноды", "нод"), "🔌"),
     "mask": ("Маскировка", ("домен", "домена", "доменов"), "🔌"),
     "cdn_via": ("Подписка через локации", ("путь", "пути", "путей"), "📥"),
     "source": ("Источники данных", ("источник", "источника", "источников"), "🔌"),

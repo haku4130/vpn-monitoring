@@ -5,6 +5,10 @@
  "heartbeat_hour_utc": 7,
  "bot_env": "/root/remnawave-bot/.env",
  "chat_key": "ADMIN_NOTIFICATIONS_CHAT_ID",
+ "measurements_path": "/var/lib/zanity-alerter/measurements.json",
+ "_comment_measurements": "сырые замеры каждого цикла для дежурного (отдельная программа, в снимок не входит): локации [status, latency] и результаты web_checks; нет ключа — файл не пишется",
+ "duty_heartbeat": {"path": "/var/lib/zanity-duty/heartbeat", "max_age": 300},
+ "_comment_duty_heartbeat": "тревога, если дежурный не обновлял отметку дольше max_age секунд; нет ключа — не проверяется",
  "sources": {
   "ip": {
    "name": "xray-checker (ip)",

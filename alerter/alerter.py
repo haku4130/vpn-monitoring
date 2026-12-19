@@ -58,6 +58,27 @@ def save_state(state):
     os.replace(tmp, STATE_PATH)
 
 
+def measurements(summary, now):
+    """Сырые замеры цикла для дежурного (отдельная программа): без порогов и без оглядки на отправленные тревоги."""
+    src = summary.get("ip_source")
+    ip = dict(src, locations={name: [v.get("status", 0), v.get("latency", 0)]
+                              for (name, _), v in summary.get("locations", {}).items()}) if src else None
+    return {"ts": now, "ip": ip, "web": summary.get("web", {})}
+
+
+def write_measurements(path, data):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError) as e:  # замеры не должны мешать тревогам
+        log("не смог записать замеры %s: %s" % (path, e))
+        return False
+    return True
+
+
 def env_value(path, key):
     """Достаём одну переменную из .env, не выполняя файл: он не парсится шеллом."""
     try:
@@ -951,6 +972,7 @@ def web_cycle(cfg, state, events, summary):
             problem = web_problem(out.returncode, int(code or 0), body, spec)
         except Exception as e:
             problem = "проба упала: %s" % type(e).__name__
+        summary.setdefault("web", {})[spec["label"]] = {"ok": problem is None, "detail": problem or "открывается"}
         evaluate(key, problem is None, problem or "открывается",
                  state, cfg, events, threshold=wc.get("failures_before_alert", 3))
         log("web: %s %s" % (spec["label"], problem or "ok"))
@@ -1149,6 +1171,8 @@ def run_cycle(cfg, state):
     ip_data, ip_other = drop_muted(ip_data, ip_other, cfg, state, "loc:")
     if ip_data:
         summary["locations"] = ip_data
+        summary["ip_source"] = {"ru": ip_src is cfg["sources"].get("ip_ru"),
+                                "interval": ip_src.get("interval_seconds", 300)}
         down = [n for (n, a), v in ip_data.items() if v.get("status", 0) < 1]
         mass = len(down) >= max(2, int(len(ip_data) * cfg.get("mass_outage_ratio", 0.5)))
         ip_errors = checker_errors(ip_src) if down else None
@@ -1254,8 +1278,27 @@ def run_cycle(cfg, state):
     # --- кабинет, лендинг и путь вебхука бота — с этой машины, то есть из РФ
     web_cycle(cfg, state, events, summary)
 
+    # --- жив ли дежурный
+    duty_check(cfg, state, events, now)
+
     history.prune(state, now)
     return events, summary
+
+
+def duty_check(cfg, state, events, now):
+    """Отметка дежурного (отдельная программа): он пишет её раз в минуту. Порог — сам возраст, поэтому тревога с первого раза."""
+    spec = cfg.get("duty_heartbeat")
+    if not spec:
+        forget_checks(state, "duty:heartbeat")
+        return
+    try:
+        with open(spec["path"]) as f:
+            age = now - float(f.read())
+        detail = "молчит %d мин" % (age // 60)
+    except (OSError, ValueError):
+        age, detail = None, "отметки нет"
+    ok = age is not None and age <= spec.get("max_age", 300)
+    evaluate("duty:heartbeat", ok, "" if ok else detail, state, cfg, events, threshold=1)
 
 
 def heartbeat_step(cfg, state, summary, now):
@@ -1357,6 +1400,11 @@ def main(argv=None):
         started = time.time()
         try:
             events, summary = run_cycle(cfg, state)
+            if cfg.get("measurements_path"):
+                try:
+                    write_measurements(cfg["measurements_path"], measurements(summary, started))
+                except Exception as e:  # тревоги ниже важнее замеров
+                    log("замеры не собраны: %s" % type(e).__name__)
             text = format_events(events)
             if text:
                 if send_telegram(cfg, text):

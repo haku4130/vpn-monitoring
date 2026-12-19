@@ -108,6 +108,8 @@ def pretty(key, name=lambda s: s):
     if key.startswith("cdn_via:"):
         loc, _, domain = key[8:].rpartition(" · ")
         return "Подписка %s через «%s»" % (domain, name(loc))
+    if key == "duty:heartbeat":
+        return "Дежурный на ctl-host"
     if key == "mass_outage":
         return "Массовое падение локаций"
     return key

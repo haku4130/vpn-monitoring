@@ -10,6 +10,7 @@
 | Алертер (`zanity-alerter.service`) | ctl-host: `/opt/zanity-alerter/alerter.py`, конфиг `/etc/zanity-alerter/config.json`, состояние `/var/lib/zanity-alerter/state.json` | `alerter/`, `deploy/alerter/` |
 | xray-checker с download-зондом | ctl-host: `/opt/zanity-monitoring/docker-compose.yml` | `deploy/monitoring/` |
 | Внешний сторож (`zanity-watchdog.timer`) | exit-1: `/opt/zanity-watchdog/watchdog.py`, env `/etc/zanity-watchdog.env` | `watchdog/`, `deploy/watchdog/` |
+| Сторож реле (`zanity-keeper.timer`) | серверы с реле (`zanity-exit-relay`) и exit-4 (`zanity-mask-exit-4`): `/opt/zanity-keeper/keeper.py`, конфиг `/etc/zanity-keeper.json`, состояние `/run/zanity-keeper/status.json` | `keeper/`, `deploy/keeper/` |
 
 Секреты в репо не хранятся: в `config.example.json` и `docker-compose.yml` они заменены на `__REDACTED__`,
 настоящие значения есть только на серверах. Токен бота и `PROXY_URL` алертер берёт из `.env` бота (`bot_env`).

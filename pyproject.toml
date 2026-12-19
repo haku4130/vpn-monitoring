@@ -15,4 +15,4 @@ dev = [
 package = false
 
 [tool.pytest.ini_options]
-testpaths = ["alerter", "watchdog"]
+testpaths = ["alerter", "watchdog", "keeper"]

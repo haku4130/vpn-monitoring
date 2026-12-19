@@ -1,0 +1,11 @@
+[Unit]
+Description=zanity: поднять упавшее реле
+After=docker.service
+
+[Service]
+Type=oneshot
+SyslogIdentifier=zanity-keeper
+ExecStart=/usr/bin/python3 /opt/zanity-keeper/keeper.py
+RuntimeDirectory=zanity-keeper
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=120

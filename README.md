@@ -7,7 +7,7 @@ It watches what users actually feel: whether each location connects, whether exi
 shows ads, whether the subscription link and the web cabinet open from inside Russia, and whether the bot
 still receives updates. It then reports to an admin chat in plain language.
 
-It runs in production at [ZanityVPN](https://zanityvpn.com): two small Python programs, no database and no
+It runs in production at [ZanityVPN](https://zanityvpn.com): three small Python programs, no database and no
 third-party dependencies on the servers.
 
 <p align="center">
@@ -44,6 +44,7 @@ This project checks each of these failures directly and alerts only when they pe
 | 🌐 Web | the cabinet and the landing page, checked from inside Russia (catches IP bans that a check from abroad can't see) |
 | 🗓 Daily summary | an album of 4 cards and a short caption at a fixed hour; it doubles as a heartbeat, so silence means a problem, not "all green" |
 | 🔇 Mute | `mute_name_patterns`: locations matching a regex are skipped and their open alerts are dropped silently — for a known, long-lived outage |
+| 🫀 On-call agent | optional: alerts at once if a separate on-call program stops updating its heartbeat file; each cycle the alerter can also write raw measurements for it (`measurements_path`) |
 
 **External watchdog** (on a different server, every minute)
 
@@ -53,6 +54,12 @@ This project checks each of these failures directly and alerts only when they pe
 | 🌐 Cabinet and landing | through the public path and directly on the origin, so an alert says *where* it broke ("origin answers, the relay path is broken") |
 | 🔐 Certificates | cabinet and landing certificates have at least 20 days left |
 | 🫀 Alerter's host | bot, panel and checker health endpoints, since the alerter goes silent together with its own server |
+
+**Relay keeper** (on each relay server, every minute)
+
+| Check | How |
+|---|---|
+| 🔁 Relay container | brings our HAProxy relay container back if it stopped or went silent on any of its ports (taken from `haproxy.cfg`): `docker start`, then `docker restart`; gives up after 3 attempts an hour; a hold file pauses it during manual work |
 
 Every check is a sample. An alert fires after **N consecutive failures**, and recovery is reported on the first
 success, together with the downtime. Related failures are glued into one line ("YouTube ads: 3 locations"),
@@ -135,16 +142,18 @@ uv run pytest
 | `alerter/summary.py`, `alerter/cards.py` | daily summary: models and Pillow rendering of the 4 cards |
 | `alerter/history.py`, `alerter/demo_data.py` | 24-hour history of samples; demo fixture for previews and tests |
 | `watchdog/watchdog.py` | external watchdog: HTTP and certificate checks, Telegram webhook health |
+| `keeper/keeper.py` | relay keeper: restarts a stopped or silent relay container |
 | `deploy/alerter/` | example config, systemd unit, step-by-step deployment and rollback |
 | `deploy/watchdog/` | example `checks.json`, systemd service and timer |
+| `deploy/keeper/` | keeper configs, systemd service and timer, install and remove script |
 | `deploy/node/` | `zanity-counters`: forced-command script on each node (traffic counters, TCP clients, conntrack) |
 | `deploy/monitoring/` | docker-compose for the two xray-checker instances |
 | `docs/OPERATIONS.md` | production notes (in Russian) |
 
 ## Running it yourself
 
-The alerter needs only Python 3.10+, `curl` and, for the daily cards, Pillow. The watchdog uses the standard
-library only. Configuration is a JSON file. `deploy/alerter/config.example.json` lists every check with a
+The alerter needs only Python 3.10+, `curl` and, for the daily cards, Pillow. The watchdog and the keeper use the
+standard library only. Configuration is a JSON file. `deploy/alerter/config.example.json` lists every check with a
 comment explaining it, and `deploy/watchdog/checks.json` does the same for the watchdog. The alerter reads the
 bot token and the admin chat ID from the bot's `.env`, so no new secrets are introduced.
 

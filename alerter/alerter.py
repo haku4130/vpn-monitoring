@@ -98,16 +98,22 @@ def _send_error(e, what=""):
     return "ошибка отправки %s(%s)" % (what, type(e).__name__)
 
 
+def setting(cfg, key):
+    """Переменная из .env бота (bot_env в конфиге), а без него — из окружения процесса."""
+    return env_value(cfg["bot_env"], key) if cfg.get("bot_env") else os.environ.get(key)
+
+
 def tg_target(cfg, chat=None, thread=True):
-    """(токен, чат, прокси в socks5h, thread_id); чат по умолчанию из .env бота, thread — из конфига."""
-    token = env_value(cfg["bot_env"], "BOT_TOKEN")
-    chat = chat or env_value(cfg["bot_env"], cfg.get("chat_key", "ADMIN_NOTIFICATIONS_CHAT_ID"))
-    proxy = env_value(cfg["bot_env"], "PROXY_URL")
+    """(токен, чат, прокси в socks5h, thread_id); см. setting(): .env бота или BOT_TOKEN, CHAT_ID, THREAD_ID, PROXY_URL."""
+    own = not cfg.get("bot_env")
+    token = setting(cfg, "BOT_TOKEN")
+    chat = chat or setting(cfg, "CHAT_ID" if own else cfg.get("chat_key", "ADMIN_NOTIFICATIONS_CHAT_ID"))
+    proxy = setting(cfg, "PROXY_URL") or None
     if proxy and proxy.startswith("socks5://"):
         # socks5h: имя резолвит выход. С socks5 curl резолвит сам, а у eth0 node-b есть IPv6 без маршрута
         # (dhcp6) — уходит AAAA, и туннель отвечает «network unreachable» (сводка 2026-10-07 не дошла).
         proxy = "socks5h://" + proxy[len("socks5://"):]
-    thread_id = cfg.get("message_thread_id") if thread else None
+    thread_id = (cfg.get("message_thread_id") or (os.environ.get("THREAD_ID") if own else None)) if thread else None
     return token, chat, proxy, (str(thread_id) if thread_id else None)
 
 
@@ -238,6 +244,13 @@ def docker_ip(name):
         return None
 
 
+def checker_curl(source, path):
+    cmd = ["curl", "-s", "-m", "20", "--noproxy", "*"]
+    if source.get("username"):
+        cmd += ["-u", "%s:%s" % (source["username"], source.get("password", ""))]
+    return cmd + ["http://%s:%s%s" % (source["host"], source.get("port", 2112), path)]
+
+
 def scrape(source):
     """Возвращает {(name, address): {"status": 0/1, "latency": ms}} или None при недоступности."""
     host = source.get("host")
@@ -245,11 +258,7 @@ def scrape(source):
         host = docker_ip(source["container"])
     if not host:
         return None
-    url = "http://%s:%s/metrics" % (host, source.get("port", 2112))
-    cmd = ["curl", "-s", "-m", "20", "--noproxy", "*"]
-    if source.get("username"):
-        cmd += ["-u", "%s:%s" % (source["username"], source.get("password", ""))]
-    cmd += [url]
+    cmd = checker_curl(dict(source, host=host), "/metrics")
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     except Exception as e:
@@ -298,11 +307,12 @@ def parse_checker_errors(text):
     return errors
 
 
-def checker_problem(line, timeout, need):
+def checker_problem(line, timeout, need, has_log=True):
     """Человеческая причина неудачи по строке лога чекера. Чистая функция — test_checker_text.py."""
     within = ("за %d с" % timeout) if timeout else "за отведённое время"
     if not line:
-        return "не отдал %d КБ %s (причина в логе чекера не найдена)" % ((need or 0) // 1024, within)
+        return "не отдал %d КБ %s" % ((need or 0) // 1024, within) + (
+            " (причина в логе чекера не найдена)" if has_log else "")
     m = re.search(r"Download error after (\d+) bytes", line)
     if m and need:
         return "отдал %d из %d КБ %s — режут полосу" % (int(m.group(1)) // 1024, need // 1024, within)
@@ -330,6 +340,34 @@ def checker_errors(source):
         log("лог %s: %s" % (container, e))
         return None
     return parse_checker_errors(r.stdout + r.stderr)
+
+
+def in_checker(container, cmd):
+    """SOCKS-порты локаций слушают 127.0.0.1 чекера: заходим в контейнер или, без container, ходим напрямую
+    (тогда алертер делит с чекером сеть, см. docker-compose.yml)."""
+    return (["docker", "exec", container] if container else []) + cmd
+
+
+def checker_socks_ports(container, source=None):
+    """{имя локации: socks-порт} или None, если чекер не ответил.
+
+    С container — из конфига xray внутри чекера, без него — из API чекера source (host, port)."""
+    if container:
+        cmd = in_checker(container, ["cat", "/app/xray_config.json"])
+    elif source and source.get("host"):
+        cmd = checker_curl(source, "/api/v1/proxies")
+    else:
+        return None
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=30)
+        if out.returncode:
+            return None
+        raw = json.loads(out.stdout.decode("utf-8", "replace") if isinstance(out.stdout, bytes) else out.stdout)
+        if container:
+            return {i["tag"].rsplit("_vless", 1)[0]: i["port"] for i in raw["inbounds"]}
+        return {p["name"]: p["proxyPort"] for p in raw["data"]}
+    except Exception:
+        return None
 
 
 def haproxy_backends(cfg):
@@ -616,20 +654,21 @@ def yt_region_cycle(cfg, state, events, summary):
     """
     yt = cfg.get("yt_region")
     if not yt:
+        for key in [k for k in state["checks"] if k.startswith("yt:")]:
+            del state["checks"][key]  # проверку выключили — её тревоги не должны висеть вечно
         return
     now = time.time()
     if now - state.get("yt_last_poll", 0) < yt.get("poll_seconds", 10800):
         summary["yt"] = state.get("yt_last", {})
         return
+    source = cfg["sources"]["ip"]
+    container = yt.get("container", source.get("container"))
+    ports = checker_socks_ports(container, source)
+    if ports is None:
+        log("yt: чекер не отдал список локаций")
+        return  # чекер ещё стартует: повторим в следующем цикле, а не через poll_seconds
     state["yt_last_poll"] = now
-    container = yt.get("container", cfg["sources"]["ip"]["container"])
-    try:
-        raw = subprocess.run(["docker", "exec", container, "cat", "/app/xray_config.json"],
-                             capture_output=True, text=True, timeout=30).stdout
-        ports = [(i["port"], i["tag"].rsplit("_vless", 1)[0]) for i in json.loads(raw)["inbounds"]]
-    except Exception as e:
-        log("yt: не прочитал конфиг чекера: %r" % e)
-        return
+    ports = [(port, name) for name, port in ports.items()]
     expected = yt.get("expected", "RU")
     targets = yt_region_targets(ports, yt.get("skip_pattern"))
     for _, name in set(ports) - set(targets):
@@ -640,7 +679,7 @@ def yt_region_cycle(cfg, state, events, summary):
         cmd = ("curl -s -m 15 -H 'Accept-Language: en' -x socks5h://127.0.0.1:%d https://www.youtube.com/"
                " | grep -oE '\"GL\":\"[A-Z]{2}\"' | head -1" % port)
         try:
-            out = subprocess.run(["docker", "exec", container, "sh", "-c", cmd],
+            out = subprocess.run(in_checker(container, ["sh", "-c", cmd]),
                                  capture_output=True, text=True, timeout=40).stdout
         except Exception:
             out = ""
@@ -700,13 +739,11 @@ def yt_speed_cycle(cfg, state, events, summary):
         summary["yt_speed"] = state.get("yt_speed_last", {})
         return
     state["yt_speed_last_poll"] = now
-    container = ys.get("container", cfg["sources"]["ip"]["container"])
-    try:
-        raw = subprocess.run(["docker", "exec", container, "cat", "/app/xray_config.json"],
-                             capture_output=True, text=True, timeout=30).stdout
-        ports = {i["tag"].rsplit("_vless", 1)[0]: i["port"] for i in json.loads(raw)["inbounds"]}
-    except Exception as e:
-        log("yt_speed: не прочитал конфиг чекера: %r" % e)
+    source = cfg["sources"]["ip"]
+    container = ys.get("container", source.get("container"))
+    ports = checker_socks_ports(container, source)
+    if ports is None:
+        log("yt_speed: чекер не отдал список локаций")
         return
     need = ys.get("bytes", 1048576)
     timeout = ys.get("timeout_seconds", 5)
@@ -720,8 +757,8 @@ def yt_speed_cycle(cfg, state, events, summary):
         proxy = "socks5h://127.0.0.1:%d" % ports[name]
         try:
             # путь к плееру меняется с каждой выкладкой YouTube — берём со страницы через ту же локацию
-            page = subprocess.run(["docker", "exec", container, "curl", "-s", "-m", "15", "-H", "Accept-Language: en",
-                                   "-x", proxy, "https://www.youtube.com/"],
+            page = subprocess.run(in_checker(container, ["curl", "-s", "-m", "15", "-H", "Accept-Language: en",
+                                                         "-x", proxy, "https://www.youtube.com/"]),
                                   capture_output=True, text=True, timeout=30).stdout
         except Exception:
             page = ""
@@ -735,10 +772,11 @@ def yt_speed_cycle(cfg, state, events, summary):
             continue
         evaluate("source:yt_speed", True, "", state, cfg, events)
         try:
-            out = subprocess.run(["docker", "exec", container, "curl", "-s", "-o", "/dev/null", "-m", str(timeout),
-                                  "-r", "0-%d" % (need - 1), "-x", proxy,
-                                  "-w", "%{http_code} %{size_download} %{time_total}",
-                                  "https://www.youtube.com" + m.group(0)],
+            out = subprocess.run(in_checker(container, [
+                                     "curl", "-s", "-o", "/dev/null", "-m", str(timeout),
+                                     "-r", "0-%d" % (need - 1), "-x", proxy,
+                                     "-w", "%{http_code} %{size_download} %{time_total}",
+                                     "https://www.youtube.com" + m.group(0)]),
                                  capture_output=True, text=True, timeout=timeout + 15).stdout.split()
         except Exception:
             out = []
@@ -903,25 +941,12 @@ def web_problem(curl_exit, code, body, spec):
 def web_url(spec, cfg):
     """URL проверки; у пути вебхука база берётся из WEBHOOK_URL бота, чтобы проверка шла за переездом реле."""
     if spec.get("webhook_from_env"):
-        base = env_value(cfg["bot_env"], spec["webhook_from_env"])
+        base = setting(cfg, spec["webhook_from_env"])
         if not base:
             return None
         u = urllib.parse.urlsplit(base.split("#")[0].strip().strip('"'))
         return "%s://%s%s" % (u.scheme, u.netloc, spec.get("path", "/"))
     return spec["url"]
-
-
-def checker_socks_ports(container):
-    """{имя локации: socks-порт} из конфига xray внутри чекера или None, если чекер не ответил."""
-    try:
-        out = subprocess.run(["docker", "exec", container, "cat", "/app/xray_config.json"],
-                             capture_output=True, timeout=30)
-        if out.returncode:
-            return None
-        raw = out.stdout.decode("utf-8", "replace") if isinstance(out.stdout, bytes) else out.stdout
-        return {i["tag"].rsplit("_vless", 1)[0]: i["port"] for i in json.loads(raw)["inbounds"]}
-    except Exception:
-        return None
 
 
 def web_cycle(cfg, state, events, summary):
@@ -940,12 +965,13 @@ def web_cycle(cfg, state, events, summary):
     state["web_last_poll"] = now
     proxy = tg_target(cfg)[2]
     timeout = str(wc.get("timeout_seconds", 15))
-    container = wc.get("via_container", (cfg.get("sources", {}).get("ip") or {}).get("container"))
+    source = cfg.get("sources", {}).get("ip") or {}
+    container = wc.get("via_container", source.get("container"))
     ports = None
     if any(spec.get("via_location") for spec in wc.get("checks", [])):
-        ports = checker_socks_ports(container) if container else None
+        ports = checker_socks_ports(container, source)
         if ports is None:
-            log("web: чекер %s не отдал конфиг — пробы через локации пропускаю" % container)
+            log("web: чекер не отдал список локаций — пробы через них пропускаю")
     keep = set()
     for spec in wc.get("checks", []):
         key = "web:%s" % spec["label"]
@@ -963,7 +989,7 @@ def web_cycle(cfg, state, events, summary):
                 evaluate(key, False, "локации «%s» нет в чекере" % via,
                          state, cfg, events, threshold=wc.get("failures_before_alert", 3))
                 continue
-            cmd = ["docker", "exec", container] + cmd + ["-x", "socks5h://127.0.0.1:%d" % ports[via]]
+            cmd = in_checker(container, cmd + ["-x", "socks5h://127.0.0.1:%d" % ports[via]])
         elif spec.get("proxy") and proxy:
             cmd += ["--proxy", proxy]
         try:
@@ -1015,14 +1041,13 @@ def cdn_via_cycle(cfg, cc, state, events, now):
     if not names or now - state.get("cdn_via_last_poll", 0) < cc.get("via_poll_seconds", 900):
         return
     state["cdn_via_last_poll"] = now
-    container = cc.get("via_container", cfg["sources"]["ip"]["container"])
-    try:
-        raw = subprocess.run(["docker", "exec", container, "cat", "/app/xray_config.json"],
-                             capture_output=True, text=True, timeout=30).stdout
-        ports = [(i["port"], i["tag"].rsplit("_vless", 1)[0]) for i in json.loads(raw)["inbounds"]]
-    except Exception as e:
-        log("cdn_via: не прочитал конфиг чекера: %r" % e)
+    source = cfg["sources"]["ip"]
+    container = cc.get("via_container", source.get("container"))
+    ports = checker_socks_ports(container, source)
+    if ports is None:
+        log("cdn_via: чекер не отдал список локаций")
         return
+    ports = [(port, name) for name, port in ports.items()]
     targets = cdn_via_targets(ports, names)
     missing = sorted(set(names) - {n for _, n in targets})
     if missing:
@@ -1030,8 +1055,8 @@ def cdn_via_cycle(cfg, cc, state, events, now):
     domains = [c["domain"] for c in cc.get("checks", [])]
     timeout = cc.get("via_timeout_seconds", 15)
     try:
-        out = subprocess.run(["docker", "exec", container, "sh", "-c",
-                              cdn_via_cmd(targets, domains, cc["path"], timeout)],
+        out = subprocess.run(in_checker(container, ["sh", "-c",
+                              cdn_via_cmd(targets, domains, cc["path"], timeout)]),
                              capture_output=True, text=True, timeout=timeout + 30).stdout
     except Exception as e:
         log("cdn_via: проба упала: %r" % e)
@@ -1162,7 +1187,9 @@ def drop_muted(data, other, cfg, state, prefix):
 
 def run_cycle(cfg, state):
     events = []
-    summary = {}
+    sources = cfg["sources"]
+    summary = {"off": [key for key, on in (("exits", sources.get("exit") or sources.get("exit_ru")),
+                                           ("yt", cfg.get("yt_region")), ("haproxy", cfg.get("haproxy_socket"))) if not on]}
     now = time.time()
 
     # --- локации: жива ли вообще
@@ -1224,14 +1251,15 @@ def run_cycle(cfg, state):
             # вычитать 1 МБ за PROXY_DOWNLOAD_TIMEOUT и вернул status=0. Чем именно
             # кончилась проба, видно только в логе чекера: его и разбираем.
             failing = [n for (n, a), v in ex_data.items() if a not in skip and v.get("status", 0) < 1]
-            ex_errors = (checker_errors(ex_src) or {}) if failing else {}
+            ex_errors = checker_errors(ex_src) if failing else {}
             for (name, addr), v in ex_data.items():
                 if addr in skip:
                     continue
                 detail = entry_label(addr, labels)
                 if v.get("status", 0) < 1:
-                    detail += " — " + checker_problem(ex_errors.get(name), ex_src.get("timeout_seconds"),
-                                                      ex_src.get("min_bytes", 1048576))
+                    detail += " — " + checker_problem((ex_errors or {}).get(name), ex_src.get("timeout_seconds"),
+                                                      ex_src.get("min_bytes", 1048576),
+                                                      has_log=bool(ex_src.get("log_container")))
                     detail += hint_text(ex_other, (name, addr))
                 key = "exit:%s" % name
                 sample = [v.get("status", 0), v.get("latency", 0)]

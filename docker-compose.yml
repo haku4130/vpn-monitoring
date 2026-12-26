@@ -1,0 +1,61 @@
+# Two xray-checkers and the alerter share one network namespace: the checkers' SOCKS ports
+# and metrics stay on 127.0.0.1, nothing is published and docker.sock is not needed.
+# `net` only holds that namespace, so a crash of any other container does not take it down.
+services:
+  net:
+    image: vpn-monitoring
+    build: .
+    command: ["sleep", "infinity"]
+    healthcheck: {disable: true}
+    init: true
+    restart: unless-stopped
+
+  checker-ip:
+    image: kutovoys/xray-checker:v1.3.1
+    network_mode: service:net
+    depends_on: {net: {condition: service_started, restart: true}}
+    restart: unless-stopped
+    logging: &logging {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+    environment: &checker
+      SUBSCRIPTION_URL: ${SUBSCRIPTION_URL:?set it in .env}
+      METRICS_HOST: 127.0.0.1
+      METRICS_PORT: "2112"
+      PROXY_CHECK_METHOD: ip
+      PROXY_CHECK_INTERVAL: "300"
+
+  checker-download:
+    image: kutovoys/xray-checker:v1.3.1
+    network_mode: service:net
+    depends_on: {net: {condition: service_started, restart: true}}
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      <<: *checker
+      METRICS_PORT: "2113"
+      XRAY_START_PORT: "20000"
+      PROXY_CHECK_METHOD: download
+      PROXY_CHECK_INTERVAL: "900"
+      PROXY_CHECK_CONCURRENCY: "1"
+      PROXY_DOWNLOAD_URL: ${DOWNLOAD_URL:-https://proof.ovh.net/files/1Mb.dat}
+      # keep in sync with sources.exit in config.json
+      PROXY_DOWNLOAD_TIMEOUT: "10"
+      PROXY_DOWNLOAD_MIN_SIZE: "1048576"
+
+  alerter:
+    image: vpn-monitoring
+    network_mode: service:net
+    depends_on: {net: {condition: service_started, restart: true}}
+    init: true
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?set it in .env}
+      CHAT_ID: ${CHAT_ID:?set it in .env}
+      THREAD_ID: ${THREAD_ID:-}
+      PROXY_URL: ${PROXY_URL:-}
+    volumes:
+      - {type: bind, source: ./config.json, target: /config.json, read_only: true, bind: {create_host_path: false}}
+      - state:/data
+
+volumes:
+  state:

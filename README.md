@@ -23,6 +23,23 @@ is blocked, so Telegram can't deliver updates. Ordinary uptime checks see none o
 
 This project checks each of these failures directly and alerts only when they persist.
 
+## Quick start
+
+You need Docker, a Telegram bot and the subscription link of a separate Remnawave user:
+
+```bash
+git clone https://github.com/haku4130/vpn-monitoring.git
+cd vpn-monitoring
+cp .env.example .env
+cp config.example.json config.json
+nano .env   # BOT_TOKEN, CHAT_ID, SUBSCRIPTION_URL
+docker compose up -d --build
+```
+
+This starts two xray-checkers and the alerter, opens no ports and does not need `docker.sock`. You get alerts for
+locations and exits and the daily summary; the other checks are switched on one by one.
+[Installation guide](docs/INSTALL.md): requirements, optional checks, the external watchdog, troubleshooting.
+
 ## What it watches
 
 **Alerter** (runs next to the panel, every 2 minutes)
@@ -138,27 +155,29 @@ uv run pytest
 
 | Path | What |
 |---|---|
+| `docker-compose.yml`, `config.example.json`, `.env.example` | quick start: the alerter with two checkers |
+| `docs/INSTALL.md` | installation guide |
 | `alerter/alerter.py` | checks, alert state machine, Telegram delivery, CLI |
 | `alerter/summary.py`, `alerter/cards.py` | daily summary: models and Pillow rendering of the 4 cards |
 | `alerter/history.py`, `alerter/demo_data.py` | 24-hour history of samples; demo fixture for previews and tests |
 | `watchdog/watchdog.py` | external watchdog: HTTP and certificate checks, Telegram webhook health |
 | `keeper/keeper.py` | relay keeper: restarts a stopped or silent relay container |
-| `deploy/alerter/` | example config, systemd unit, step-by-step deployment and rollback |
+| `deploy/alerter/` | full config with every check, systemd unit, deployment notes from production (in Russian) |
 | `deploy/watchdog/` | example `checks.json`, systemd service and timer |
 | `deploy/keeper/` | keeper configs, systemd service and timer, install and remove script |
 | `deploy/node/` | `zanity-counters`: forced-command script on each node (traffic counters, TCP clients, conntrack) |
 | `deploy/monitoring/` | docker-compose for the two xray-checker instances |
 | `docs/OPERATIONS.md` | production notes (in Russian) |
 
-## Running it yourself
+## Production setup
 
-The alerter needs only Python 3.10+, `curl` and, for the daily cards, Pillow. The watchdog and the keeper use the
-standard library only. Configuration is a JSON file. `deploy/alerter/config.example.json` lists every check with a
-comment explaining it, and `deploy/watchdog/checks.json` does the same for the watchdog. The alerter reads the
-bot token and the admin chat ID from the bot's `.env`, so no new secrets are introduced.
+[ZanityVPN](https://zanityvpn.com) runs the same code directly on the host with every check on. That needs Python 3.10+,
+`curl`, `openssl`, `ssh` and, for the cards, Pillow; the watchdog and the keeper use the standard library only.
+`deploy/alerter/config.example.json` lists every check with a comment, and `deploy/watchdog/checks.json` does the same
+for the watchdog. With `bot_env` in the config, the alerter reads the token and the chat from the `.env` of an existing
+[Bedolaga bot](https://github.com/BEDOLAGA-DEV/remnawave-bedolaga-telegram-bot).
 
-This is a snapshot of a working setup, not a packaged product. It assumes Remnawave, xray-checker and a Telegram
-bot, and the code comments are in Russian. Addresses, domains and host names in the examples are placeholders
+Alerts, cards and code comments are in Russian. Addresses, domains and host names in the examples are placeholders
 (RFC 5737, `example.*`).
 
 ## License

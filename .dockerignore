@@ -1,0 +1,4 @@
+*
+!alerter
+**/__pycache__
+**/test_*.py

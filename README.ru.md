@@ -23,6 +23,23 @@ VPN для пользователей из России ломается нео�
 
 Этот проект проверяет каждую такую поломку напрямую и шлёт тревогу, только если она держится.
 
+## Быстрый старт
+
+Нужны Docker, бот в Telegram и ссылка подписки отдельного пользователя Remnawave:
+
+```bash
+git clone https://github.com/haku4130/vpn-monitoring.git
+cd vpn-monitoring
+cp .env.example .env
+cp config.example.json config.json
+nano .env   # BOT_TOKEN, CHAT_ID, SUBSCRIPTION_URL
+docker compose up -d --build
+```
+
+Запустятся два xray-checker и алертер. Порты наружу не открываются, доступ к `docker.sock` не нужен. Сразу работают
+тревоги по локациям и выходам и суточная сводка, остальные проверки включаются по одной.
+[Инструкция по установке](docs/INSTALL.ru.md): требования, дополнительные проверки, внешний сторож, частые проблемы.
+
 ## Что проверяется
 
 **Алертер** (рядом с панелью, раз в 2 минуты)
@@ -137,27 +154,28 @@ uv run pytest
 
 | Путь | Что |
 |---|---|
+| `docker-compose.yml`, `config.example.json`, `.env.example` | быстрый старт: алертер с двумя чекерами |
+| `docs/INSTALL.ru.md` | инструкция по установке |
 | `alerter/alerter.py` | проверки, логика тревог, отправка в Telegram, CLI |
 | `alerter/summary.py`, `alerter/cards.py` | суточная сводка: модели и отрисовка 4 карточек на Pillow |
 | `alerter/history.py`, `alerter/demo_data.py` | история замеров за сутки; демо-фикстура для превью и тестов |
 | `watchdog/watchdog.py` | внешний сторож: HTTP и сертификаты, здоровье вебхука Telegram |
 | `keeper/keeper.py` | сторож реле: поднимает остановленный или молчащий контейнер реле |
-| `deploy/alerter/` | пример конфига, юнит systemd, пошаговая выкладка и откат |
+| `deploy/alerter/` | полный конфиг со всеми проверками, юнит systemd, заметки о выкладке на прод |
 | `deploy/watchdog/` | пример `checks.json`, сервис и таймер systemd |
 | `deploy/keeper/` | конфиги сторожа реле, сервис и таймер systemd, скрипт установки и удаления |
 | `deploy/node/` | `zanity-counters`: скрипт forced command на каждой ноде (счётчики трафика, TCP-клиенты, conntrack) |
 | `deploy/monitoring/` | docker-compose для двух xray-checker |
 | `docs/OPERATIONS.md` | заметки по эксплуатации прода |
 
-## Как запустить у себя
+## Как это работает в проде
 
-Алертеру нужны только Python 3.10+, `curl` и, для карточек, Pillow; внешний сторож и сторож реле обходятся стандартной
-библиотекой.
-Настройки — в JSON. В `deploy/alerter/config.example.json` каждая проверка описана комментарием, у внешнего сторожа то
-же самое в `deploy/watchdog/checks.json`. Токен бота и ID админ-чата алертер берёт из `.env` бота, так что
-новых секретов не появляется.
+В [ZanityVPN](https://zanityvpn.com) тот же код работает прямо на сервере, со всеми проверками. Для этого нужны Python 3.10+,
+`curl`, `openssl`, `ssh` и, для карточек, Pillow; внешний сторож и сторож реле обходятся стандартной библиотекой.
+В `deploy/alerter/config.example.json` каждая проверка описана комментарием, у внешнего сторожа то же самое в
+`deploy/watchdog/checks.json`. С `bot_env` в конфиге алертер берёт токен и чат из `.env` уже работающего
+[бота Bedolaga](https://github.com/BEDOLAGA-DEV/remnawave-bedolaga-telegram-bot).
 
-Это снимок работающей установки, а не готовый продукт: рассчитан на Remnawave, xray-checker и Telegram-бота.
 Адреса, домены и имена хостов в примерах — заглушки (RFC 5737, `example.*`).
 
 ## Лицензия

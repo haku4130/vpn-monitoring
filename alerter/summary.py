@@ -356,6 +356,8 @@ def subsystem_counts(summary):
 def _tiles(summary):
     tiles = []
     counts = subsystem_counts(summary)
+    # необязательная проверка, которой нет в конфиге, — не «нет данных»
+    empty = lambda key: "не настроено" if key in summary.get("off", ()) else "нет данных"
     locs = _entries(summary.get("locations"))
     if locs:
         down = [display_name(n) for n, v in locs.items() if not _up(v)]
@@ -376,7 +378,7 @@ def _tiles(summary):
         sub = "медленнее всех %s %.0f мс" % (display_name(slow[1]), slow[0]) if slow[0] else ""
         tiles.append(Tile("Выходы", "%d/%d" % (x, len(exits)), ratio_status(x, len(exits)), sub))
     else:
-        tiles.append(Tile("Выходы", "—", "none", "нет данных"))
+        tiles.append(Tile("Выходы", "—", "none", empty("exits")))
     yt = {n: g for n, g in (summary.get("yt") or {}).items() if not is_divider(n)}
     if yt:
         bad = [g for g in yt.values() if g != "RU"]
@@ -389,7 +391,7 @@ def _tiles(summary):
         x = counts["yt"][0]
         tiles.append(Tile("YouTube без рекламы", "%d/%d" % (x, len(yt)), ratio_status(x, len(yt)), sub))
     else:
-        tiles.append(Tile("YouTube без рекламы", "—", "none", "нет данных"))
+        tiles.append(Tile("YouTube без рекламы", "—", "none", empty("yt")))
     hap = summary.get("haproxy") or {}
     if hap:
         pools = {}
@@ -406,7 +408,7 @@ def _tiles(summary):
         # падение целого пула — красный, как и падение локации
         tiles.append(Tile("HAProxy", "%d/%d" % (x, len(hap)), "bad" if dead else ratio_status(x, len(hap)), sub))
     else:
-        tiles.append(Tile("HAProxy", "—", "none", "нет данных"))
+        tiles.append(Tile("HAProxy", "—", "none", empty("haproxy")))
     return tiles
 
 

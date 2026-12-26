@@ -259,7 +259,9 @@ def render_dashboard(m):
 # --- 2. локации × входы
 
 ROW_H = 40
-FOOTNOTE = "YouTube: страна, которую видит Google (RU = без рекламы). Задержка — худший из входов, до первого байта."
+MIN_COL = 76  # уже обрезаются «Основной вход», «режут» и четырёхзначная задержка
+FOOT_YT = "YouTube: страна, которую видит Google (RU = без рекламы). "
+FOOT_LATENCY = "Задержка — худший из входов, до первого байта."
 
 
 def _column_label(c, cx, cy, label, colw):
@@ -275,12 +277,14 @@ def _column_label(c, cx, cy, label, colw):
 
 
 def render_matrix(m):
-    w = W
-    labels = [col if col == MAIN_COLUMN else "Вход " + col for col in m.columns] + ["YouTube", "Задержка"]
+    has_yt = any(r.yt[1] != "none" for r in m.rows)
+    labels = ([col if col == MAIN_COLUMN else "Вход " + col for col in m.columns]
+              + (["YouTube"] if has_yt else []) + ["Задержка"])
+    w = max(W, 2 * PAD + 210 + len(labels) * MIN_COL)
     colw = min(108, (w - 2 * PAD - 210) / len(labels))
     name_end = w - PAD - len(labels) * colw
     centers = [name_end + colw * (i + 0.5) for i in range(len(labels))]
-    foot = wrap(FOOTNOTE, w - 2 * PAD, 11)
+    foot = wrap((FOOT_YT if has_yt else "") + FOOT_LATENCY, w - 2 * PAD, 11)
     y0 = 92
     h = y0 + 26 + ROW_H * max(1, len(m.rows)) + 14 + 15 * len(foot) + 18
 
@@ -297,12 +301,12 @@ def render_matrix(m):
         cy = y + ROW_H / 2
         c.line(PAD, y, w - PAD, y)
         name_cell(c, 28, cy, r.flag, r.name, 14, 18, name_end - 8)
-        values = list(r.cells) + [r.yt]
+        values = list(r.cells) + ([r.yt] if has_yt else [])
         for i, (text, status) in enumerate(values):
             if status == "none":
                 c.text((centers[i], cy), "—", 14, MUTED, anchor="mm")
             else:
-                pill(c, centers[i], cy, text, status, 52 if i == len(values) - 1 else 64, colw - 8)
+                pill(c, centers[i], cy, text, status, 52 if i == len(r.cells) else 64, colw - 8)
         text, status = r.latency
         c.text((centers[-1], cy), fit_text(text, colw - 6, 13), 13, STATUS.get(status, STATUS["none"])[0],
                anchor="mm")

@@ -114,5 +114,9 @@ docker compose down -v   # -v also deletes the history
   topic, `403` that the bot is not in the chat. `000` means api.telegram.org is unreachable: set `PROXY_URL`.
 - **All locations are down.** `docker compose logs checker-ip`. Equal `Source IP` and `Proxy IP` mean the exit is this
   same server. No locations at all: open the subscription link and check that the user is active and has squads.
+- **All locations are down, `checker-ip` logs `EOF`, but `checker-download` works.** Your nodes block the address in
+  `IP_CHECK_URL`. Set another service in `.env` that answers with your IP as plain text.
+- **`no valid proxy configurations found` on the first start.** Both checkers register the same HWID device at once, and
+  one of them may be refused. It restarts by itself. If the error repeats, check the subscription link.
 - **Why did a location fail?** The reason is in `docker compose logs checker-ip checker-download`. The alerter does not
   quote it, because reading other containers' logs would require access to `docker.sock`.

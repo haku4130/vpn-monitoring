@@ -1,11 +1,12 @@
 import copy
 import io
 import unittest
-from unittest import mock
 from datetime import datetime, timezone
+from unittest import mock
 
 from PIL import Image
 
+import cards
 from cards import fit_text, render_all, render_dashboard, render_heatmap, render_matrix, render_speed, text_width
 from demo_data import demo_history, demo_state, demo_summary
 from summary import _EMOJI, AlertGroup, build_models
@@ -64,6 +65,28 @@ class Render(unittest.TestCase):
         short = copy.deepcopy(m.heatmap)
         short.rows = short.rows[:2]
         self.assertLess(png(render_heatmap(short)).height, png(render_heatmap(m.heatmap)).height)
+
+    def test_matrix_with_many_entries_keeps_values_whole(self):
+        mx = copy.deepcopy(demo_models().matrix)
+        mx.columns = ["Основной вход"] + ["in%d" % i for i in range(9)]
+        for r in mx.rows:
+            r.cells = [("режут", "warn")] * 10
+            r.latency = ("1869 мс", "bad")
+        drawn, text = [], cards.Card.text
+        with mock.patch.object(cards.Card, "text", lambda c, xy, s, *a, **k: (drawn.append(s), text(c, xy, s, *a, **k))):
+            render_matrix(mx)
+        self.assertEqual(drawn.count("режут"), 10 * len(mx.rows))
+        self.assertEqual(drawn.count("1869 мс"), len(mx.rows))
+        self.assertIn("Основной", drawn)
+
+    def test_matrix_hides_youtube_when_off(self):
+        mx = copy.deepcopy(demo_models().matrix)
+        for r in mx.rows:
+            r.yt = ("", "none")
+        drawn, text = [], cards.Card.text
+        with mock.patch.object(cards.Card, "text", lambda c, xy, s, *a, **k: (drawn.append(s), text(c, xy, s, *a, **k))):
+            render_matrix(mx)
+        self.assertFalse([s for s in drawn if "YouTube" in s])
 
     def test_no_emoji_reaches_font_drawing(self):
         from PIL import ImageDraw

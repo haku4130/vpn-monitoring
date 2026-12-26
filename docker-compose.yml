@@ -21,6 +21,7 @@ services:
       METRICS_HOST: 127.0.0.1
       METRICS_PORT: "2112"
       PROXY_CHECK_METHOD: ip
+      PROXY_IP_CHECK_URL: ${IP_CHECK_URL:-https://icanhazip.com}
       PROXY_CHECK_INTERVAL: "300"
 
   checker-download:
